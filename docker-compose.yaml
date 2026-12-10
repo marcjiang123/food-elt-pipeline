@@ -9,7 +9,7 @@ services:
     # after 2.5.0 (floci-io/floci#8472) and no release has it yet. Switch to the
     # first release that includes it (2.6.0 or later) once one ships.
     image: floci/floci:nightly-11152026
-    container_name: floci
+    container_name: food-floci
     networks:
       lakehouse_net:
     ports:
@@ -38,7 +38,7 @@ services:
   # Spark engine itself, so the query engine still runs locally. It is
   # configured exactly as it would be against real AWS Glue.
   spark-iceberg:
-    container_name: spark-iceberg
+    container_name: food-spark-iceberg
     build: spark/
     networks:
       lakehouse_net:
@@ -54,6 +54,8 @@ services:
       # Creates the bucket and the Glue database so Spark has somewhere to
       # write. Runs here because the Floci image has no AWS CLI.
       - ./init:/opt/init:ro
+      # PySpark ETL jobs: `spark-submit /home/iceberg/jobs/<job>.py`.
+      - ./jobs:/home/iceberg/jobs
     command: ["sh", "-c", "/opt/init/01-bootstrap-lake.sh && exec /bin/notebook"]
     environment:
       # 12 digits, so Floci resolves this to account 000000000000 — the value
@@ -71,5 +73,55 @@ services:
       - 8888:8888    # Jupyter
       - 4040:4040    # Spark driver UI
 
+  # Source system for Open Food Facts: a document store for its nested JSON
+  # (OFF itself runs on MongoDB). A plain container next to Floci, which only
+  # emulates AWS services. The named volume keeps the loaded collection across
+  # restarts, so a rerun of source-loader skips it.
+  mongo:
+    image: mongo:7.0
+    container_name: food-mongo
+    networks:
+      lakehouse_net:
+    # Cap the WiredTiger cache: the default (half of RAM) starves Spark.
+    command: ["mongod", "--wiredTigerCacheSizeGB", "1"]
+    ports:
+      - 127.0.0.1:27017:27017   # for mongosh / Compass on the host
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Step 2: loads the source systems, writes the baseline counts to
+  # s3://food-lake/baseline/source_counts.json, then exits. Creates the RDS
+  # Postgres instance (FDC + FDA) and fills MongoDB (OFF). Safe to rerun:
+  # tables and collections already loaded from the same files are skipped.
+  # Later pipeline steps wait on it with `service_completed_successfully`.
+  source-loader:
+    build: source_loader/
+    container_name: food-source-loader
+    init: true
+    networks:
+      lakehouse_net:
+    depends_on:
+      floci:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    volumes:
+      - ./data:/data:ro
+    environment:
+      - AWS_ACCESS_KEY_ID=000000000000
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_REGION=us-east-1
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ENDPOINT_URL=http://floci:4566
+      - MONGO_URI=mongodb://mongo:27017
+
 networks:
   lakehouse_net:
+
+volumes:
+  mongo_data:

@@ -4,5 +4,5 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bootstrap.sql generate_load.py ./
-CMD ["python", "-u", "generate_load.py"]
+COPY schema.sql load_sources.py ./
+CMD ["python", "-u", "load_sources.py"]
