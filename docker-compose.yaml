@@ -76,7 +76,7 @@ services:
   # Source system for Open Food Facts: a document store for its nested JSON
   # (OFF itself runs on MongoDB). A plain container next to Floci, which only
   # emulates AWS services. The named volume keeps the loaded collection across
-  # restarts, so a rerun of source-loader skips it.
+  # restarts, so a rerun of ingest skips reloading it.
   mongo:
     image: mongo:7.0
     container_name: food-mongo
@@ -94,14 +94,18 @@ services:
       timeout: 5s
       retries: 30
 
-  # Step 2: loads the source systems, writes the baseline counts to
-  # s3://food-lake/baseline/source_counts.json, then exits. Creates the RDS
-  # Postgres instance (FDC + FDA) and fills MongoDB (OFF). Safe to rerun:
-  # tables and collections already loaded from the same files are skipped.
-  # Later pipeline steps wait on it with `service_completed_successfully`.
-  source-loader:
-    build: source_loader/
-    container_name: food-source-loader
+  # Steps 2 and 3, then exits:
+  #   load_sources.py  creates the RDS Postgres instance (FDC + FDA) and fills
+  #                    MongoDB (OFF); writes the baseline counts to
+  #                    s3://food-lake/baseline/source_counts.json
+  #   extract_raw.py   copies every source object, untransformed, to
+  #                    s3://food-lake/raw/<dataset>/<date>/ with a manifest
+  # Safe to rerun: loads already done from the same files are skipped, and a
+  # same-day extract replaces that day's folder. Later steps wait on it with
+  # `service_completed_successfully`.
+  ingest:
+    build: ingest/
+    container_name: food-ingest
     init: true
     networks:
       lakehouse_net:

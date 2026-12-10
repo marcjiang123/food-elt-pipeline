@@ -59,7 +59,7 @@ csv.field_size_limit(sys.maxsize)  # ingredient lists run to several KB
 
 
 def log(message):
-    print(f"[source-loader] {message}", flush=True)
+    print(f"[load] {message}", flush=True)
 
 
 def check_inputs():

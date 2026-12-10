@@ -62,7 +62,7 @@ tables, registers them in Glue, creates the Athena views, and runs validation.
 
 ## Step 2: Source systems (done)
 
-`docker compose up` starts `source-loader` (`source_loader/load_sources.py`). It loads
+`docker compose up` starts the `ingest` container, which runs `ingest/load_sources.py`. It loads
 all three datasets, records the baseline counts, and exits.
 
 | Dataset | Source system | Object | Why |
@@ -122,15 +122,45 @@ the same set of IDs.
 
 ---
 
-## Step 3: Extract → raw/bronze (planned)
+## Step 3: Extract → raw/bronze (done)
 
-- Write `jobs/extract_raw.py`. For each dataset it dumps the source system as-is, with
-  no transformation, to `raw/<dataset>/<YYYY-MM-DD>/`: CSV for Postgres tables, JSONL
-  for MongoDB.
-- Write `_manifest.json` per dataset: source system, extract timestamp, file names, row
-  counts. The job asserts that the counts equal the Step 2 baseline.
-- Idempotency: delete and rewrite that date's prefix, so a same-day rerun never
-  duplicates data.
+`ingest/extract_raw.py` (about 120 lines of Python) runs in the same `ingest` container
+right after `load_sources.py`, and only if loading succeeded. It reads each source as the read-only
+`etluser` and writes one gzipped file per source object:
+
+| Dataset | Source system → object | Raw file | Rows |
+|---|---|---|---|
+| fdc | Postgres `sources.fdc.food` | `raw/fdc/<date>/food.csv.gz` | 2,010,212 |
+| fdc | Postgres `sources.fdc.branded_food` | `raw/fdc/<date>/branded_food.csv.gz` | 2,010,212 |
+| fda | Postgres `sources.fda.food_enforcement` | `raw/fda/<date>/food_enforcement.csv.gz` | 29,673 |
+| off | MongoDB `off.products` | `raw/off/<date>/products.jsonl.gz` | 1,011,382 |
+
+All files are in bucket `s3://food-lake/`; the total is 443 MB compressed.
+
+**No transformation.**
+- **Postgres tables** are written by Postgres itself (`COPY (SELECT * FROM t) TO STDOUT
+  WITH (FORMAT csv, HEADER)`). A NULL is an unquoted empty field and `''` is a quoted
+  `""`.
+- **MongoDB documents** are written one per line, without the `_id` that MongoDB adds
+  on insert.
+- **Verified against the source files:**
+  - Both FDC tables parse to exactly the same rows, in the same order, as `food.csv`
+    and `branded_food.csv`.
+  - The OFF lines are byte-identical to the subset.
+  - The FDA rows match all 29,673 JSON records field for field (0 mismatches), and
+    absent keys are written as NULL.
+
+**Manifest** (`_manifest.json`, one per dataset): dataset, `date_loaded`, source system,
+extract time, and each file with its source object and row count.
+
+**Counts match Step 2.** Each object's extracted row count is checked against
+`s3://food-lake/baseline/source_counts.json`. A mismatch fails the run before the
+manifest is written.
+
+**Same-day reruns.** Before writing, the job deletes that dataset's `raw/<dataset>/<date>/`
+folder. Tested: a rerun replaced the 7 files and left 7. `date_loaded` is the UTC date.
+
+Run time: about 2.5 minutes.
 
 ---
 
