@@ -81,17 +81,6 @@ CREATE TABLE IF NOT EXISTS fda.food_enforcement
     more_code_info             TEXT
 );
 
--- One row per loaded table: lets a rerun skip a table already loaded from the
--- same file, and records the Step 2 baseline count.
-CREATE TABLE IF NOT EXISTS public.load_audit
-(
-    table_name  TEXT PRIMARY KEY,
-    source_file TEXT        NOT NULL,
-    file_bytes  BIGINT      NOT NULL,
-    row_count   BIGINT      NOT NULL,
-    loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
 -- etluser can connect and SELECT, nothing else: the extract job cannot modify
 -- the source system.
 DO
@@ -107,6 +96,6 @@ END
 $$;
 
 GRANT CONNECT ON DATABASE sources TO readonly;
-GRANT USAGE ON SCHEMA fdc, fda, public TO readonly;
-GRANT SELECT ON ALL TABLES IN SCHEMA fdc, fda, public TO readonly;
+GRANT USAGE ON SCHEMA fdc, fda TO readonly;
+GRANT SELECT ON ALL TABLES IN SCHEMA fdc, fda TO readonly;
 GRANT readonly TO etluser;

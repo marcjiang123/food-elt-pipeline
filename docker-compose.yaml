@@ -45,18 +45,23 @@ services:
     depends_on:
       floci:
         condition: service_healthy
+      # Steps 2-3 must finish before the Spark steps read raw/.
+      ingest:
+        condition: service_completed_successfully
     volumes:
       # JupyterLab's root folder; notebooks you create are saved here.
       - ./notebooks:/home/iceberg/notebooks
-      # Sample OneShop data. Same relative path on the laptop and in a
-      # `docker exec` shell (which starts in /home/iceberg): data/users.csv
-      - ./data:/home/iceberg/data
-      # Creates the bucket and the Glue database so Spark has somewhere to
-      # write. Runs here because the Floci image has no AWS CLI.
+      # The datasets, read-only (the pipeline itself reads raw/ in S3).
+      - ./data:/home/iceberg/data:ro
+      # Bootstrap script: makes sure the food-lake bucket exists. Runs here
+      # because the Floci image has no AWS CLI.
       - ./init:/opt/init:ro
       # PySpark ETL jobs: `spark-submit /home/iceberg/jobs/<job>.py`.
       - ./jobs:/home/iceberg/jobs
-    command: ["sh", "-c", "/opt/init/01-bootstrap-lake.sh && exec /bin/notebook"]
+    # Create the buckets, run the Spark steps (4-7), then start Jupyter. `;`
+    # rather than `&&`: Jupyter starts even if a step fails, so you can debug;
+    # the log then ends with the error instead of "[pipeline] done".
+    command: ["sh", "-c", "/opt/init/01-bootstrap-lake.sh && sh /home/iceberg/jobs/run_pipeline.sh; exec /bin/notebook"]
     environment:
       # 12 digits, so Floci resolves this to account 000000000000 — the value
       # the Iceberg REST catalog expects as its `warehouse`.
@@ -75,8 +80,8 @@ services:
 
   # Source system for Open Food Facts: a document store for its nested JSON
   # (OFF itself runs on MongoDB). A plain container next to Floci, which only
-  # emulates AWS services. The named volume keeps the loaded collection across
-  # restarts, so a rerun of ingest skips reloading it.
+  # emulates AWS services. The named volume keeps the collection across
+  # restarts (ingest still reloads it on every run).
   mongo:
     image: mongo:7.0
     container_name: food-mongo
@@ -100,7 +105,7 @@ services:
   #                    s3://food-lake/baseline/source_counts.json
   #   extract_raw.py   copies every source object, untransformed, to
   #                    s3://food-lake/raw/<dataset>/<date>/ with a manifest
-  # Safe to rerun: loads already done from the same files are skipped, and a
+  # Safe to rerun: the loader empties and refills every source object, and a
   # same-day extract replaces that day's folder. Later steps wait on it with
   # `service_completed_successfully`.
   ingest:
@@ -122,7 +127,6 @@ services:
       - AWS_REGION=us-east-1
       - AWS_DEFAULT_REGION=us-east-1
       - AWS_ENDPOINT_URL=http://floci:4566
-      - MONGO_URI=mongodb://mongo:27017
 
 networks:
   lakehouse_net:

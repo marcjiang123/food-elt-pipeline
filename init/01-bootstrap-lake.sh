@@ -17,16 +17,12 @@ ensure_bucket() {
   fi
 }
 
-ensure_bucket warehouse
-
-if aws --endpoint-url "$ENDPOINT" glue get-database --name accounts >/dev/null 2>&1; then
-  echo "[bootstrap] Glue database 'accounts' exists"
-else
-  echo "[bootstrap] creating Glue database 'accounts'"
-  aws --endpoint-url "$ENDPOINT" glue create-database \
-    --database-input '{"Name":"accounts","Description":"OneShop user accounts","LocationUri":"s3://warehouse/accounts"}'
-fi
-
-ensure_bucket athena-results
+# One bucket for the whole lakehouse, one prefix per layer:
+#   baseline/  Step 2 counts      raw/      Step 3 (bronze)
+#   clean/     Step 4 (silver)    curated/  Step 5 (gold)
+#   athena-results/  Step 7 query output
+# The ingest container creates it first; this is a no-op unless it is missing.
+# The Glue databases are created by the Spark jobs that write them.
+ensure_bucket food-lake
 
 echo "[bootstrap] done"
