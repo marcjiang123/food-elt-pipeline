@@ -56,7 +56,7 @@ no retail UPC, and many predate the FDC/OFF catalogs. Firm name (`recalling_firm
 `docker compose up` runs four stages. (1) Bootstrap the source systems. (2) Extract
 from each source into `s3://…/raw/<dataset>/<date>/` and write a manifest. (3) Spark
 cleaning writes Iceberg clean tables. (4) Spark integration writes Iceberg curated
-tables, registers them in Glue, creates the Athena views, and runs validation.
+tables, registers them in Glue, runs validation, and creates the Athena queries.
 
 ---
 
@@ -310,26 +310,644 @@ FDC.
 
 ---
 
-## Step 6: Validation (planned)
+## Step 6: Validation (done)
 
-- Row counts raw → clean → curated per table.
-- Join keys: not null, and unique where expected (`gtin14` in clean FDC and OFF;
-  `recall_number` in clean FDA).
-- Trace 3 records by hand from source to curated. Candidates that join to both FDC and
-  OFF:
-  - **F-1519-2016**: Harris Teeter white chocolate macadamia cookies, undeclared peanut,
-    Class II. FDC stores the GTIN as 11 digits (`07203695132`) and OFF as 13
-    (`0007203695132`); they meet only after padding to 14.
-  - Two more candidates are still to be picked. F-0651-2022 (Dole baby spinach) no
-    longer qualifies: it matched only through the store code `20737696`.
-  - The Republic of Tea recall (event 100384) matches neither catalog, so it is an
-    unmatched-row example rather than a trace.
-- Everything runs on `docker compose up`, using `depends_on:
-  service_completed_successfully`.
+`jobs/validate.py` runs as the last Spark step of `docker compose up`. It prints the
+counts below and fails the pipeline (exit 1) if any check fails. All 23 checks pass.
 
-## Step 7: Athena (planned)
+**Row counts, source → raw → clean → curated:**
 
-- Register the curated tables in Glue.
-- Create ≥3 views: recall rate by category × NOVA; top missed allergens; brand owners
-  with repeat allergen recalls.
-- Results and screenshots go in the slide deck.
+| Source object | Source (Step 2) | Raw (manifest) | Clean table | Clean rows |
+|---|---|---|---|---|
+| `sources.fdc.branded_food` | 2,010,212 | 2,010,212 | `clean.fdc_product` | 2,010,212 |
+| `sources.fdc.food` | 2,010,212 | 2,010,212 | `clean.fdc_product` | 2,010,212 |
+| `sources.fda.food_enforcement` | 29,673 | 29,673 | `clean.fda_recall` | 29,673 |
+| `off.products` | 1,011,382 | 1,011,382 | `clean.off_product` | 1,011,382 |
+
+**Why raw and clean have the same row counts.** Each main clean table keeps exactly one
+row per source record. Step 4 changes columns (types, trimming, new key columns); it never
+filters rows:
+- **Nothing is filtered out.** A record whose barcode can't become a GTIN-14 stays, with
+  `gtin14` NULL: 60 FDC rows and 37,842 OFF rows.
+- **Duplicates are flagged, not removed.** FDC publishes a new record (new `fdc_id`) each
+  time a product's label data is updated, so its 2,010,212 records cover only 443,254
+  distinct GTINs. The other 1,566,898 rows are older versions, kept with
+  `is_dup_gtin = true` (443,254 + 1,566,898 + 60 = 2,010,212). OFF has 5 flagged
+  duplicates (973,535 + 5 + 37,842 = 1,011,382). FDA has no duplicate `recall_number`.
+- **The FDC join is one-to-one.** `branded_food` and `food` contain the same 2,010,212
+  `fdc_id` values, each once, so joining them on `fdc_id` neither drops nor multiplies
+  rows.
+
+Row counts change only where the grain changes: in the child tables
+(`clean.fda_recall_upc` 20,053: one barcode in one recall; `clean.off_product_tag`
+5,228,517: one tag on one product), and in the curated tables, which keep only matched
+recalls and aggregate by category × NOVA group. Duplicates are excluded at that point:
+curated joins use only the `NOT is_dup_gtin` record for each GTIN.
+
+**Why each curated table has the rows it has.** Each count follows from the clean
+tables, and `validate.py` checks the parts marked ✔.
+
+*`curated.recall_product`: 5,103 rows.* One row = one barcode from one recall that matched
+an FDC or OFF product.
+- It starts from `clean.fda_recall_upc`: 20,053 rows, one per barcode found in a recall's
+  text. 14,950 of them match neither catalog and are left out: 20,053 − 14,950 = 5,103.
+- The 5,103 rows match both catalogs (2,946), FDC only (300) or OFF only (1,857).
+- They come from 3,932 recalls, because a recall that lists several products gets one row
+  per product: 521 recalls give 1,692 rows, and the other 3,411 give one row each
+  (3,411 + 1,692 = 5,103).
+- ✔ Every row is a row of `clean.fda_recall_upc`, and no (recall, barcode) pair appears
+  twice.
+
+*`curated.category_recall_rate`: 933 rows.* One row = one FDC category × one NOVA group.
+- It starts from the 443,254 current FDC products (one per barcode, duplicates excluded).
+  Each is put in exactly one group: its FDC category (351 categories, plus "no
+  category") × its OFF NOVA group (1–4, or NULL if OFF does not have or grade it). Only
+  933 of the possible combinations contain any products.
+- ✔ `products` sums to 443,254: every product is counted once, none lost or doubled.
+- ✔ `recalled_products` sums to 2,954, the number of distinct FDC barcodes in
+  `recall_product`. That table has 3,246 FDC-matched rows, because some products were
+  recalled more than once; each product is counted once here.
+
+*`curated.allergen_recall`: 921 rows.* One row = one allergen named in one allergen
+recall, for one matched product.
+- It starts from the 840 `recall_product` rows whose reason is an undeclared allergen.
+  Each becomes one row per allergen its reason names (of the 9 major allergen groups):
+
+  | Allergens named | `recall_product` rows | `allergen_recall` rows |
+  |---|---|---|
+  | 0 | 86 | 0 |
+  | 1 | 629 | 629 |
+  | 2 | 97 | 194 |
+  | 3 | 16 | 48 |
+  | 4 | 10 | 40 |
+  | 5 | 2 | 10 |
+  | **total** | **840** | **921** |
+
+- The 86 rows with no row here name something outside the 9 groups: sulfites, food dyes
+  (Yellow 5, Red 40), aspartame, coconut.
+- ✔ Every row's (recall, barcode) is a row of `recall_product`, and no
+  (recall, barcode, allergen) appears twice.
+
+**Join keys:**
+
+| Table | Key | Not null | Unique |
+|---|---|---|---|
+| `clean.fdc_product` | `fdc_id` | ✔ | ✔ |
+| `clean.fdc_product` | `gtin14` | 60 NULL (barcode not 8–14 digits) | ✔ among `NOT is_dup_gtin` |
+| `clean.off_product` | `code` / `gtin14` | `code` ✔; `gtin14` 37,842 NULL (internal OFF codes) | ✔ among `NOT is_dup_gtin` |
+| `clean.fda_recall` | `recall_number` | 1 NULL, flagged `is_missing_recall_number` | ✔ |
+| `clean.fda_recall` | `event_id` | ✔ | no: one event has many recalls (by design) |
+| `clean.fda_recall_upc` | (`recall_number`, `event_id`, `gtin14`) | `gtin14` ✔ | ✔ |
+| `curated.recall_product` | (`recall_number`, `event_id`, `gtin14`) | `gtin14` ✔ | ✔ |
+| `curated.category_recall_rate` | (`branded_food_category`, `nova_group`) | NULL allowed (NULL = not in OFF) | ✔ |
+| `curated.allergen_recall` | (`recall_number`, `event_id`, `gtin14`, `allergen`) | `gtin14` ✔ | ✔ |
+
+**Three records traced by hand.** Each record was looked up in its source system (`psql`,
+`mongosh`), in the raw file in S3, and in the clean and curated Iceberg tables. The
+tables below show every field at every layer, side by side. The three recalls take
+different paths through the join: FDC + OFF, FDC only, OFF only.
+
+How to read the tables:
+- `NULL` is SQL NULL (or JSON `null`); `''` is an empty string in Postgres.
+- In the raw CSV, `""` is a quoted empty field (Postgres's `''`) and *(empty)* is an
+  unquoted empty field (Postgres's NULL), so raw keeps the difference.
+- Clean turns both into `NULL`, trims text, and casts types (see the Clean type column).
+- `→ name` rows are columns that Step 4 derives; they have no source value.
+- Long text is shortened to its first 90 characters, with its total length, except the
+  FDA fields the pipeline parses (`product_description`, `code_info`, `more_code_info`,
+  `reason_for_recall`), which are shown in full.
+
+*Trace 1: F-1519-2016, Harris Teeter cookies: matches FDC and OFF, undeclared peanut.*
+
+FDA record:
+
+| Field | Source: Postgres `fda.food_enforcement` | Raw: `food_enforcement.csv.gz` | Clean: `clean.fda_recall` | Clean type |
+|---|---|---|---|---|
+| status | Terminated | Terminated | Terminated | string |
+| city | Matthews | Matthews | Matthews | string |
+| state | NC | NC | NC | string |
+| country | United States | United States | United States | string |
+| classification | Class II | Class II | Class II | string |
+| openfda | {} | {} | *(dropped: `{}` in every record)* |  |
+| product_type | Food | Food | Food | string |
+| event_id | 73990 | 73990 | 73990 | int |
+| recalling_firm | Harris Teeter | Harris Teeter | Harris Teeter | string |
+| → recalling_firm_norm | — | — | harris teeter | string |
+| address_1 | 701 Crestdale Rd | 701 Crestdale Rd | 701 Crestdale Rd | string |
+| address_2 | `''` | `""` | `NULL` | string |
+| postal_code | 28105-1700 | 28105-1700 | 28105-1700 | string |
+| voluntary_mandated | Voluntary: Firm initiated | Voluntary: Firm initiated | Voluntary: Firm initiated | string |
+| initial_firm_notification | E-Mail | E-Mail | E-Mail | string |
+| distribution_pattern | DE, DC, GA, MD, NC, SC & VA | DE, DC, GA, MD, NC, SC & VA | DE, DC, GA, MD, NC, SC & VA | string |
+| recall_number | F-1519-2016 | F-1519-2016 | F-1519-2016 | string |
+| → is_missing_recall_number | — | — | `false` | boolean |
+| → is_dup_recall_number | — | — | `false` | boolean |
+| product_description | Gourmet White Chocolate Macadamia Cookies, UPC 0007203695132, 4 Ct (Pack 24/4 Ct) | Gourmet White Chocolate Macadamia Cookies, UPC 0007203695132, 4 Ct (Pack 24/4 Ct) | Gourmet White Chocolate Macadamia Cookies, UPC 0007203695132, 4 Ct (Pack 24/4 Ct) | string |
+| product_quantity | 8048 units | 8048 units | 8048 units | string |
+| reason_for_recall | Undeclared allergen; Peanut Protein | Undeclared allergen; Peanut Protein | Undeclared allergen; Peanut Protein | string |
+| recall_initiation_date | 20160420 | 20160420 | 2016-04-20 | date |
+| center_classification_date | 20160614 | 20160614 | 2016-06-14 | date |
+| report_date | 20160622 | 20160622 | 2016-06-22 | date |
+| code_info | UPC: 0007203695132 - Item # 932350 | UPC: 0007203695132 - Item # 932350 | UPC: 0007203695132 - Item # 932350 | string |
+| termination_date | 20161123 | 20161123 | 2016-11-23 | date |
+| more_code_info | `''` | `""` | `NULL` | string |
+
+Barcodes found in the recall text (`clean.fda_recall_upc`):
+
+| `code_text` (as found in the text) | `gtin14` | `valid_check_digit` |
+|---|---|---|
+| 0007203695132 | 00007203695132 | `true` |
+
+FDC: four records share this barcode. Step 4 flags all but the newest (`modified_date`):
+
+| `fdc_id` | `gtin_upc` | `gtin14` | `modified_date` | `available_date` | `is_dup_gtin` |
+|---|---|---|---|---|---|
+| 745276 | 07203695132 | 00007203695132 | 2019-08-30 | 2019-12-06 | `true` |
+| 1410848 | 07203695132 | 00007203695132 | 2019-08-30 | 2021-02-26 | `true` |
+| 1703128 | 07203695132 | 00007203695132 | 2019-08-30 | 2021-03-19 | `true` |
+| 1975563 | 07203695132 | 00007203695132 | 2021-05-29 | 2021-07-29 | `false` |
+
+The current FDC record, `fdc_id` 1975563:
+
+| Field | Source: Postgres `fdc.branded_food` / `fdc.food` | Raw: `branded_food.csv.gz` / `food.csv.gz` | Clean: `clean.fdc_product` | Clean type |
+|---|---|---|---|---|
+| branded_food.fdc_id | 1975563 | 1975563 | 1975563 | int |
+| food.fdc_id | 1975563 | 1975563 | *(join key with `branded_food`)* |  |
+| food.description | GOURMET WHITE CHOCOLATE MACADAMIA NUT COOKIES, GOURMET WHITE CHOCOLATE MACADAMIA NUT | GOURMET WHITE CHOCOLATE MACADAMIA NUT COOKIES, GOURMET WHITE CHOCOLATE MACADAMIA NUT | GOURMET WHITE CHOCOLATE MACADAMIA NUT COOKIES, GOURMET WHITE CHOCOLATE MACADAMIA NUT | string |
+| branded_food.brand_owner | Harris-Teeter Inc. | Harris-Teeter Inc. | Harris-Teeter Inc. | string |
+| → brand_owner_norm | — | — | harris teeter | string |
+| branded_food.brand_name | HARRIS TEETER | HARRIS TEETER | HARRIS TEETER | string |
+| branded_food.subbrand_name | FRESH FOODS MARKET | FRESH FOODS MARKET | FRESH FOODS MARKET | string |
+| branded_food.gtin_upc | 07203695132 | 07203695132 | 07203695132 | string |
+| → gtin14 | — | — | 00007203695132 | string |
+| branded_food.ingredients | BLEACHED ENRICHED FLOUR (WHEAT FLOUR, NIACIN, REDUCED IRON, THIAMINE MONONITRATE, RIBOFLAV… (571 chars) | BLEACHED ENRICHED FLOUR (WHEAT FLOUR, NIACIN, REDUCED IRON, THIAMINE MONONITRATE, RIBOFLAV… (571 chars) | BLEACHED ENRICHED FLOUR (WHEAT FLOUR, NIACIN, REDUCED IRON, THIAMINE MONONITRATE, RIBOFLAV… (571 chars) | string |
+| branded_food.not_a_significant_source_of | `''` | `""` | `NULL` | string |
+| branded_food.serving_size | 113.0 | 113.0 | 113.0 | double |
+| branded_food.serving_size_unit | g | g | g | string |
+| branded_food.household_serving_fulltext | 1 COOKIE | 1 COOKIE | 1 COOKIE | string |
+| branded_food.branded_food_category | Cookies & Biscuits | Cookies & Biscuits | Cookies & Biscuits | string |
+| branded_food.data_source | LI | LI | LI | string |
+| branded_food.package_weight | 16 oz/1 lbs/453 g | 16 oz/1 lbs/453 g | 16 oz/1 lbs/453 g | string |
+| branded_food.modified_date | 2021-05-29 | 2021-05-29 | 2021-05-29 | date |
+| branded_food.available_date | 2021-07-29 | 2021-07-29 | 2021-07-29 | date |
+| branded_food.discontinued_date | `''` | `""` | `NULL` | date |
+| branded_food.market_country | United States | United States | United States | string |
+| branded_food.trade_channel | `''` | `""` | `NULL` | string |
+| branded_food.preparation_state_code | `''` | `""` | `NULL` | string |
+| branded_food.short_description | `''` | `""` | `NULL` | string |
+| branded_food.material_code | `''` | `""` | `NULL` | string |
+| food.data_type | branded_food | branded_food | branded_food | string |
+| food.publication_date | 2021-07-29 | 2021-07-29 | 2021-07-29 | date |
+| food.food_category_id | `''` | `""` | *(dropped: empty in every row)* |  |
+| food.market_country | United States | United States | *(not kept: same as `branded_food.market_country`)* |  |
+| food.trade_channel | `''` | `""` | *(not kept: `branded_food.trade_channel` used)* |  |
+| food.microbe_data | [{"min_value":null,"uom":null,"microbe_method":null,"microbe_code":null}] | [{"min_value":null,"uom":null,"microbe_method":null,"microbe_code":null}] | *(dropped: placeholder in all but 17 rows)* |  |
+| → is_dup_gtin | — | — | `false` | boolean |
+
+OFF product `0007203695132`:
+
+| Field | Source: MongoDB `off.products` | Raw: `products.jsonl.gz` | Clean: `clean.off_product` (+ `off_product_tag`) | Clean type |
+|---|---|---|---|---|
+| code | 0007203695132 | "0007203695132" | 0007203695132 | string |
+| → gtin14 | — | — | 00007203695132 | string |
+| product_name | White chocolate macadamia nut gourmet cookies, white chocolate macadamia nut | "White chocolate macadamia nut gourmet cookies, white chocolate macadamia nut" | White chocolate macadamia nut gourmet cookies, white chocolate macadamia nut | string |
+| brands | `NULL` | null | `NULL` | string |
+| brand_owner | Harris-Teeter Inc. | "Harris-Teeter Inc." | Harris-Teeter Inc. | string |
+| → brand_owner_norm | — | — | harris teeter | string |
+| quantity | `NULL` | null | `NULL` | string |
+| ingredients_text | Bleached enriched flour (wheat flour, niacin, reduced iron, thiamine mononitrate, riboflav… (571 chars) | "Bleached enriched flour (wheat flour, niacin, reduced iron, thiamine mononitrate, riboflav… (571 chars)" | Bleached enriched flour (wheat flour, niacin, reduced iron, thiamine mononitrate, riboflav… (571 chars) | string |
+| nutriscore_grade | e | "e" | e | string |
+| nutriscore_score | 30 | 30 | 30 | int |
+| nova_group | 4 | 4 | 4 | int |
+| countries_tags | ["en:united-states"] | ["en:united-states"] | *(not kept: `en:united-states` in every record, the subset filter)* |  |
+| categories_tags | ["en:snacks", "en:sweet-snacks", "en:biscuits-and-cakes", "en:biscuits"] | ["en:snacks", "en:sweet-snacks", "en:biscuits-and-cakes", "en:biscuits"] | 4 rows in `clean.off_product_tag`: en:snacks, en:sweet-snacks, en:biscuits-and-cakes, en:biscuits | string per row |
+| labels_tags | `NULL` | null | 0 rows in `clean.off_product_tag` | string per row |
+| allergens_tags | ["en:eggs", "en:gluten", "en:milk", "en:nuts", "en:soybeans"] | ["en:eggs", "en:gluten", "en:milk", "en:nuts", "en:soybeans"] | 5 rows in `clean.off_product_tag`: en:eggs, en:gluten, en:milk, en:nuts, en:soybeans | string per row |
+| additives_tags | ["en:e322", "en:e322i", "en:e330", "en:e450", "en:e450i", "en:e500", "en:e500ii"] | ["en:e322", "en:e322i", "en:e330", "en:e450", "en:e450i", "en:e500", "en:e500ii"] | 7 rows in `clean.off_product_tag`: en:e322, en:e322i, en:e330, en:e450, en:e450i, en:e500, en:e500ii | string per row |
+| ingredients_analysis_tags | ["en:palm-oil", "en:non-vegan", "en:vegetarian-status-unknown"] | ["en:palm-oil", "en:non-vegan", "en:vegetarian-status-unknown"] | 3 rows in `clean.off_product_tag`: en:palm-oil, en:non-vegan, en:vegetarian-status-unknown | string per row |
+| nutriments.energy-kcal_100g → energy_kcal_100g | 460 | 460 | 460.0 | double |
+| nutriments.fat_100g → fat_100g | 22.12 | 22.12 | 22.12 | double |
+| nutriments.saturated-fat_100g → saturated_fat_100g | 10.62 | 10.62 | 10.62 | double |
+| nutriments.carbohydrates_100g → carbohydrates_100g | 61.06 | 61.06 | 61.06 | double |
+| nutriments.sugars_100g → sugars_100g | 38.05 | 38.05 | 38.05 | double |
+| nutriments.fiber_100g → fiber_100g | 0.9 | 0.9 | 0.9 | double |
+| nutriments.proteins_100g → proteins_100g | 4.42 | 4.42 | 4.42 | double |
+| nutriments.salt_100g → salt_100g | 0.8625 | 0.8625 | 0.8625 | double |
+| nutriments.sodium_100g → sodium_100g | 0.34500000000000003 | 0.34500000000000003 | 0.34500000000000003 | double |
+| nutriments (other keys) | 81 more keys | 81 more keys | *(not kept)* |  |
+| created_t → created_at | 1587675611 | 1587675611 | 2020-04-23 21:00:11 | timestamp |
+| last_modified_t → last_modified_at | 1728039758 | 1728039758 | 2024-10-04 11:02:38 | timestamp |
+| → is_dup_gtin | — | — | `false` | boolean |
+
+FDC stores the barcode as 11 digits (`07203695132`) and OFF as 13 (`0007203695132`); both
+become `00007203695132` and meet in the join.
+
+Curated: `curated.recall_product` (one row: this barcode in this recall):
+
+| Column | Value | Type | Comes from |
+|---|---|---|---|
+| gtin14 | 00007203695132 | string | `clean.fda_recall_upc.gtin14`: the join key |
+| recall_number | F-1519-2016 | string | `clean.fda_recall` |
+| event_id | 73990 | int | `clean.fda_recall` |
+| classification | Class II | string | `clean.fda_recall` |
+| status | Terminated | string | `clean.fda_recall` |
+| recall_initiation_date | 2016-04-20 | date | `clean.fda_recall` |
+| recall_year | 2016 | int | year of `recall_initiation_date` |
+| recalling_firm | Harris Teeter | string | `clean.fda_recall` |
+| product_description | Gourmet White Chocolate Macadamia Cookies, UPC 0007203695132, 4 Ct (Pack 24/4 Ct) | string | `clean.fda_recall` |
+| reason_for_recall | Undeclared allergen; Peanut Protein | string | `clean.fda_recall` |
+| reason_category | allergen | string | keyword match on `reason_for_recall` |
+| valid_check_digit | `true` | boolean | `clean.fda_recall_upc` |
+| fdc_id | 1975563 | int | `clean.fdc_product` (current record for the GTIN) |
+| fdc_description | GOURMET WHITE CHOCOLATE MACADAMIA NUT COOKIES, GOURMET WHITE CHOCOLATE MACADAMIA NUT | string | `clean.fdc_product.description` |
+| brand_owner | Harris-Teeter Inc. | string | `clean.fdc_product` |
+| branded_food_category | Cookies & Biscuits | string | `clean.fdc_product` |
+| fdc_ingredients | BLEACHED ENRICHED FLOUR (WHEAT FLOUR, NIACIN, REDUCED IRON, THIAMINE MONONITRATE, RIBOFLAV… (571 chars) | string | `clean.fdc_product.ingredients` |
+| off_product_name | White chocolate macadamia nut gourmet cookies, white chocolate macadamia nut | string | `clean.off_product.product_name` |
+| off_brands | `NULL` | string | `clean.off_product.brands` |
+| nova_group | 4 | int | `clean.off_product` |
+| nutriscore_grade | e | string | `clean.off_product` |
+| in_off | `true` | boolean | an OFF product matched |
+| in_fdc | `true` | boolean | an FDC product matched |
+
+`curated.allergen_recall` (one row: peanut). Neither catalog's label lists peanut:
+
+| Column | Value | Type | Comes from |
+|---|---|---|---|
+| recall_number | F-1519-2016 | string | `clean.fda_recall` |
+| event_id | 73990 | int | `clean.fda_recall` |
+| classification | Class II | string | `clean.fda_recall` |
+| recall_initiation_date | 2016-04-20 | date | `clean.fda_recall` |
+| recall_year | 2016 | int | year of `recall_initiation_date` |
+| recalling_firm | Harris Teeter | string | `clean.fda_recall` |
+| reason_for_recall | Undeclared allergen; Peanut Protein | string | `clean.fda_recall` |
+| gtin14 | 00007203695132 | string | `clean.fda_recall_upc.gtin14`: the join key |
+| fdc_id | 1975563 | int | `clean.fdc_product` (current record for the GTIN) |
+| fdc_description | GOURMET WHITE CHOCOLATE MACADAMIA NUT COOKIES, GOURMET WHITE CHOCOLATE MACADAMIA NUT | string | `clean.fdc_product.description` |
+| brand_owner | Harris-Teeter Inc. | string | `clean.fdc_product` |
+| branded_food_category | Cookies & Biscuits | string | `clean.fdc_product` |
+| off_product_name | White chocolate macadamia nut gourmet cookies, white chocolate macadamia nut | string | `clean.off_product.product_name` |
+| allergen | peanut | string | allergen keyword found in `reason_for_recall` |
+| in_fdc_ingredients | `false` | boolean | allergen keyword found in `fdc_ingredients` |
+| in_off_allergen_tags | `false` | boolean | OFF `allergens` tags include it |
+
+`curated.category_recall_rate`: the product counts in Cookies & Biscuits × NOVA 4:
+
+| Column | Value | Type | Comes from |
+|---|---|---|---|
+| branded_food_category | Cookies & Biscuits | string | `clean.fdc_product` |
+| nova_group | 4 | int | `clean.off_product` |
+| products | 8595 | bigint | current FDC products in this category × NOVA group |
+| recalled_products | 34 | bigint | of those, products with ≥ 1 matched recall |
+| class_i_recalled_products | 16 | bigint | of those, with a Class I recall |
+| product_recalls | 35 | bigint | sum of recalls over the products |
+| recalled_per_1000_products | 3.96 | double | `recalled_products` × 1000 / `products` |
+
+*Trace 2: F-0014-2024, Shaw's Greek salad: matches FDC only, Listeria.*
+
+FDA record:
+
+| Field | Source: Postgres `fda.food_enforcement` | Raw: `food_enforcement.csv.gz` | Clean: `clean.fda_recall` | Clean type |
+|---|---|---|---|---|
+| status | Terminated | Terminated | Terminated | string |
+| city | Baltimore | Baltimore | Baltimore | string |
+| state | MD | MD | MD | string |
+| country | United States | United States | United States | string |
+| classification | Class I | Class I | Class I | string |
+| openfda | {} | {} | *(dropped: `{}` in every record)* |  |
+| product_type | Food | Food | Food | string |
+| event_id | 91653 | 91653 | 91653 | int |
+| recalling_firm | FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine | FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine | FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine | string |
+| → recalling_firm_norm | — | — | fresh ideation food group dba fresh creative cuisine | string |
+| address_1 | 2800 Wegworth Ln | 2800 Wegworth Ln | 2800 Wegworth Ln | string |
+| address_2 | N/A | N/A | N/A | string |
+| postal_code | 21230-3300 | 21230-3300 | 21230-3300 | string |
+| voluntary_mandated | Voluntary: Firm initiated | Voluntary: Firm initiated | Voluntary: Firm initiated | string |
+| initial_firm_notification | Press Release | Press Release | Press Release | string |
+| distribution_pattern | The recalled product was distributed to the following states: MD, PA, DE, NY, DC, NJ, NC, CT, SC, VA, MA . | The recalled product was distributed to the following states: MD, PA, DE, NY, DC, NJ, NC, CT, SC, VA, MA . | The recalled product was distributed to the following states: MD, PA, DE, NY, DC, NJ, NC, CT, SC, VA, MA . | string |
+| recall_number | F-0014-2024 | F-0014-2024 | F-0014-2024 | string |
+| → is_missing_recall_number | — | — | `false` | boolean |
+| → is_dup_recall_number | — | — | `false` | boolean |
+| product_description | Shaw's, Greek Salad with dressing, Net . Wt. 8.75 Oz. Single Serving, Keep refrigerated | Shaw's, Greek Salad with dressing, Net . Wt. 8.75 Oz. Single Serving, Keep refrigerated | Shaw's, Greek Salad with dressing, Net . Wt. 8.75 Oz. Single Serving, Keep refrigerated | string |
+| product_quantity | 455 | 455 | 455 | string |
+| reason_for_recall | On 02/03/2023, FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine of Baltimore, MD is  initiating a recall of  various products sold from January 24, 2023 through January 30, 2023 because the products have the potential to be contaminated with Listeria monocytogenes . | On 02/03/2023, FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine of Baltimore, MD is  initiating a recall of  various products sold from January 24, 2023 through January 30, 2023 because the products have the potential to be contaminated with Listeria monocytogenes . | On 02/03/2023, FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine of Baltimore, MD is  initiating a recall of  various products sold from January 24, 2023 through January 30, 2023 because the products have the potential to be contaminated with Listeria monocytogenes . | string |
+| recall_initiation_date | 20230203 | 20230203 | 2023-02-03 | date |
+| center_classification_date | 20231017 | 20231017 | 2023-10-17 | date |
+| report_date | 20230322 | 20230322 | 2023-03-22 | date |
+| code_info | UPC Code : 813141022622 | UPC Code : 813141022622 | UPC Code : 813141022622 | string |
+| termination_date | 20231017 | 20231017 | 2023-10-17 | date |
+| more_code_info | `NULL` | *(empty)* | `NULL` | string |
+
+Barcodes found in the recall text:
+
+| `code_text` (as found in the text) | `gtin14` | `valid_check_digit` |
+|---|---|---|
+| 813141022622 | 00813141022622 | `true` |
+
+FDC: three records share this barcode. Two tie on `modified_date`, so the later
+`available_date` decides:
+
+| `fdc_id` | `gtin_upc` | `gtin14` | `modified_date` | `available_date` | `is_dup_gtin` |
+|---|---|---|---|---|---|
+| 2194833 | 813141022622 | 00813141022622 | 2021-10-21 | 2021-12-01 | `true` |
+| 2203665 | 813141022622 | 00813141022622 | 2021-11-09 | 2021-12-30 | `true` |
+| 2215122 | 813141022622 | 00813141022622 | 2021-11-09 | 2022-01-06 | `false` |
+
+The current FDC record, `fdc_id` 2215122:
+
+| Field | Source: Postgres `fdc.branded_food` / `fdc.food` | Raw: `branded_food.csv.gz` / `food.csv.gz` | Clean: `clean.fdc_product` | Clean type |
+|---|---|---|---|---|
+| branded_food.fdc_id | 2215122 | 2215122 | 2215122 | int |
+| food.fdc_id | 2215122 | 2215122 | *(join key with `branded_food`)* |  |
+| food.description | GREEK SALAD W/DRESSING, GREEK | GREEK SALAD W/DRESSING, GREEK | GREEK SALAD W/DRESSING, GREEK | string |
+| branded_food.brand_owner | FRESH IDEATION FOOD GROUP LLC | FRESH IDEATION FOOD GROUP LLC | FRESH IDEATION FOOD GROUP LLC | string |
+| → brand_owner_norm | — | — | fresh ideation food group | string |
+| branded_food.brand_name | `''` | `""` | `NULL` | string |
+| branded_food.subbrand_name | `''` | `""` | `NULL` | string |
+| branded_food.gtin_upc | 813141022622 | 813141022622 | 813141022622 | string |
+| → gtin14 | — | — | 00813141022622 | string |
+| branded_food.ingredients | INGREDIENTS: LETTUCE BLEND (ARCADIAN LETTUCE BLEND (RED LEAF, GREEN LEAF): LETTUCE; KALE);… (631 chars) | INGREDIENTS: LETTUCE BLEND (ARCADIAN LETTUCE BLEND (RED LEAF, GREEN LEAF): LETTUCE; KALE);… (631 chars) | INGREDIENTS: LETTUCE BLEND (ARCADIAN LETTUCE BLEND (RED LEAF, GREEN LEAF): LETTUCE; KALE);… (631 chars) | string |
+| branded_food.not_a_significant_source_of | `''` | `""` | `NULL` | string |
+| branded_food.serving_size | 274.0 | 274.0 | 274.0 | double |
+| branded_food.serving_size_unit | g | g | g | string |
+| branded_food.household_serving_fulltext | 9 13/20 ONZ | 9 13/20 ONZ | 9 13/20 ONZ | string |
+| branded_food.branded_food_category | Pickles, Olives, Peppers & Relishes | Pickles, Olives, Peppers & Relishes | Pickles, Olives, Peppers & Relishes | string |
+| branded_food.data_source | LI | LI | LI | string |
+| branded_food.package_weight | 8.6 oz/244 g | 8.6 oz/244 g | 8.6 oz/244 g | string |
+| branded_food.modified_date | 2021-11-09 | 2021-11-09 | 2021-11-09 | date |
+| branded_food.available_date | 2022-01-06 | 2022-01-06 | 2022-01-06 | date |
+| branded_food.discontinued_date | `''` | `""` | `NULL` | date |
+| branded_food.market_country | United States | United States | United States | string |
+| branded_food.trade_channel | `''` | `""` | `NULL` | string |
+| branded_food.preparation_state_code | `''` | `""` | `NULL` | string |
+| branded_food.short_description | `''` | `""` | `NULL` | string |
+| branded_food.material_code | `''` | `""` | `NULL` | string |
+| food.data_type | branded_food | branded_food | branded_food | string |
+| food.publication_date | 2022-01-06 | 2022-01-06 | 2022-01-06 | date |
+| food.food_category_id | `''` | `""` | *(dropped: empty in every row)* |  |
+| food.market_country | United States | United States | *(not kept: same as `branded_food.market_country`)* |  |
+| food.trade_channel | `''` | `""` | *(not kept: `branded_food.trade_channel` used)* |  |
+| food.microbe_data | [{"min_value":null,"uom":null,"microbe_method":null,"microbe_code":null}] | [{"min_value":null,"uom":null,"microbe_method":null,"microbe_code":null}] | *(dropped: placeholder in all but 17 rows)* |  |
+| → is_dup_gtin | — | — | `false` | boolean |
+
+OFF: no document has this barcode (`db.products.countDocuments({code: /813141022622$/})` = 0).
+
+Curated: `curated.recall_product` (`in_off` false, so the OFF columns are NULL):
+
+| Column | Value | Type | Comes from |
+|---|---|---|---|
+| gtin14 | 00813141022622 | string | `clean.fda_recall_upc.gtin14`: the join key |
+| recall_number | F-0014-2024 | string | `clean.fda_recall` |
+| event_id | 91653 | int | `clean.fda_recall` |
+| classification | Class I | string | `clean.fda_recall` |
+| status | Terminated | string | `clean.fda_recall` |
+| recall_initiation_date | 2023-02-03 | date | `clean.fda_recall` |
+| recall_year | 2023 | int | year of `recall_initiation_date` |
+| recalling_firm | FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine | string | `clean.fda_recall` |
+| product_description | Shaw's, Greek Salad with dressing, Net . Wt. 8.75 Oz. Single Serving, Keep refrigerated | string | `clean.fda_recall` |
+| reason_for_recall | On 02/03/2023, FRESH IDEATION FOOD GROUP, LLC dba Fresh Creative Cuisine of Baltimore, MD… (275 chars) | string | `clean.fda_recall` |
+| reason_category | listeria | string | keyword match on `reason_for_recall` |
+| valid_check_digit | `true` | boolean | `clean.fda_recall_upc` |
+| fdc_id | 2215122 | int | `clean.fdc_product` (current record for the GTIN) |
+| fdc_description | GREEK SALAD W/DRESSING, GREEK | string | `clean.fdc_product.description` |
+| brand_owner | FRESH IDEATION FOOD GROUP LLC | string | `clean.fdc_product` |
+| branded_food_category | Pickles, Olives, Peppers & Relishes | string | `clean.fdc_product` |
+| fdc_ingredients | INGREDIENTS: LETTUCE BLEND (ARCADIAN LETTUCE BLEND (RED LEAF, GREEN LEAF): LETTUCE; KALE);… (631 chars) | string | `clean.fdc_product.ingredients` |
+| off_product_name | `NULL` | string | `clean.off_product.product_name` |
+| off_brands | `NULL` | string | `clean.off_product.brands` |
+| nova_group | `NULL` | int | `clean.off_product` |
+| nutriscore_grade | `NULL` | string | `clean.off_product` |
+| in_off | `false` | boolean | an OFF product matched |
+| in_fdc | `true` | boolean | an FDC product matched |
+
+`curated.category_recall_rate`: counted in Pickles, Olives, Peppers & Relishes × NOVA NULL
+(NULL because the product is not in OFF). No `allergen_recall` row: not an allergen recall.
+
+| Column | Value | Type | Comes from |
+|---|---|---|---|
+| branded_food_category | Pickles, Olives, Peppers & Relishes | string | `clean.fdc_product` |
+| nova_group | `NULL` | int | `clean.off_product` |
+| products | 2389 | bigint | current FDC products in this category × NOVA group |
+| recalled_products | 9 | bigint | of those, products with ≥ 1 matched recall |
+| class_i_recalled_products | 7 | bigint | of those, with a Class I recall |
+| product_recalls | 14 | bigint | sum of recalls over the products |
+| recalled_per_1000_products | 3.77 | double | `recalled_products` × 1000 / `products` |
+
+*Trace 3: F-0009-2022, kale sold under three brands: matches OFF only; one recall becomes three rows.*
+
+FDA record:
+
+| Field | Source: Postgres `fda.food_enforcement` | Raw: `food_enforcement.csv.gz` | Clean: `clean.fda_recall` | Clean type |
+|---|---|---|---|---|
+| status | Completed | Completed | Completed | string |
+| city | Norman Park | Norman Park | Norman Park | string |
+| state | GA | GA | GA | string |
+| country | United States | United States | United States | string |
+| classification | Class I | Class I | Class I | string |
+| openfda | {} | {} | *(dropped: `{}` in every record)* |  |
+| product_type | Food | Food | Food | string |
+| event_id | 88689 | 88689 | 88689 | int |
+| recalling_firm | Terry and Joe Baker Farms, Llc dba Baker Farms | Terry and Joe Baker Farms, Llc dba Baker Farms | Terry and Joe Baker Farms, Llc dba Baker Farms | string |
+| → recalling_firm_norm | — | — | terry and joe baker farms dba baker farms | string |
+| address_1 | 3667 Ellenton Norman Park Rd | 3667 Ellenton Norman Park Rd | 3667 Ellenton Norman Park Rd | string |
+| address_2 | `''` | `""` | `NULL` | string |
+| postal_code | 31771-5025 | 31771-5025 | 31771-5025 | string |
+| voluntary_mandated | Voluntary: Firm initiated | Voluntary: Firm initiated | Voluntary: Firm initiated | string |
+| initial_firm_notification | Two or more of the following: Email, Fax, Letter, Press Release, Telephone, Visit | Two or more of the following: Email, Fax, Letter, Press Release, Telephone, Visit | Two or more of the following: Email, Fax, Letter, Press Release, Telephone, Visit | string |
+| distribution_pattern | Product was shipped to the following states: AL, AR, FL, GA, KS, MO, MS, NC, NY, OH & VA. | Product was shipped to the following states: AL, AR, FL, GA, KS, MO, MS, NC, NY, OH & VA. | Product was shipped to the following states: AL, AR, FL, GA, KS, MO, MS, NC, NY, OH & VA. | string |
+| recall_number | F-0009-2022 | F-0009-2022 | F-0009-2022 | string |
+| → is_missing_recall_number | — | — | `false` | boolean |
+| → is_dup_recall_number | — | — | `false` | boolean |
+| product_description | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellenton Norman Park Road, Norman Park GA 31771 UPC 8 13098 02001 6; Kroger DISTRIBUTED BY THE KROGER CO. CINCINNATI, OHIO 45202 UPC 0 11110 18170 1 & SEG Grocers DISTRIBUTED BY: SOUTHEASTERN GROCERS 8928 PROMINENCE PKWY #200, JACKSONVILLE, FL 32256 UPC 0 38259 11482 7 | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellenton Norman Park Road, Norman Park GA 31771 UPC 8 13098 02001 6; Kroger DISTRIBUTED BY THE KROGER CO. CINCINNATI, OHIO 45202 UPC 0 11110 18170 1 & SEG Grocers DISTRIBUTED BY: SOUTHEASTERN GROCERS 8928 PROMINENCE PKWY #200, JACKSONVILLE, FL 32256 UPC 0 38259 11482 7 | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellenton Norman Park Road, Norman Park GA 31771 UPC 8 13098 02001 6; Kroger DISTRIBUTED BY THE KROGER CO. CINCINNATI, OHIO 45202 UPC 0 11110 18170 1 & SEG Grocers DISTRIBUTED BY: SOUTHEASTERN GROCERS 8928 PROMINENCE PKWY #200, JACKSONVILLE, FL 32256 UPC 0 38259 11482 7 | string |
+| product_quantity | 891cs/8/1lb bags | 891cs/8/1lb bags | 891cs/8/1lb bags | string |
+| reason_for_recall | The firm was notified by one of their customers that during a random testing by ODA the product test positive for Listeria monocytogenes. | The firm was notified by one of their customers that during a random testing by ODA the product test positive for Listeria monocytogenes. | The firm was notified by one of their customers that during a random testing by ODA the product test positive for Listeria monocytogenes. | string |
+| recall_initiation_date | 20210915 | 20210915 | 2021-09-15 | date |
+| center_classification_date | 20211005 | 20211005 | 2021-10-05 | date |
+| report_date | 20211013 | 20211013 | 2021-10-13 | date |
+| code_info | BEST BY 09-18-2021 107020-21832 | BEST BY 09-18-2021 107020-21832 | BEST BY 09-18-2021 107020-21832 | string |
+| termination_date | `NULL` | *(empty)* | `NULL` | date |
+| more_code_info | `''` | `""` | `NULL` | string |
+
+Three barcodes found in `product_description`, written with spaces; Step 4 keeps the digits
+and pads them to 14:
+
+| `code_text` (as found in the text) | `gtin14` | `valid_check_digit` |
+|---|---|---|
+| 0 11110 18170 1 | 00011110181701 | `true` |
+| 0 38259 11482 7 | 00038259114827 | `true` |
+| 8 13098 02001 6 | 00813098020016 | `true` |
+
+FDC: none of the three barcodes is in `fdc.branded_food`.
+
+OFF: all three are. The NOVA-graded one in full, `0038259114827`:
+
+| Field | Source: MongoDB `off.products` | Raw: `products.jsonl.gz` | Clean: `clean.off_product` (+ `off_product_tag`) | Clean type |
+|---|---|---|---|---|
+| code | 0038259114827 | "0038259114827" | 0038259114827 | string |
+| → gtin14 | — | — | 00038259114827 | string |
+| product_name | Kale | "Kale" | Kale | string |
+| brands | Southeastern Grocers | "Southeastern Grocers" | Southeastern Grocers | string |
+| brand_owner | `NULL` | null | `NULL` | string |
+| → brand_owner_norm | — | — | `NULL` | string |
+| quantity | 454g | "454g" | 454g | string |
+| ingredients_text | Kale | "Kale" | Kale | string |
+| nutriscore_grade | a | "a" | a | string |
+| nutriscore_score | -6 | -6 | -6 | int |
+| nova_group | 1 | 1 | 1 | int |
+| countries_tags | ["en:united-states"] | ["en:united-states"] | *(not kept: `en:united-states` in every record, the subset filter)* |  |
+| categories_tags | ["en:plant-based-foods-and-beverages", "en:plant-based-foods", "en:fruits-and-vegetables-b… (131 chars) | ["en:plant-based-foods-and-beverages", "en:plant-based-foods", "en:fruits-and-vegetables-b… (131 chars) | 4 rows in `clean.off_product_tag`: en:plant-based-foods-and-beverages, en:plant-based-foods, en:fruits-and-vegetables-based-f… (121 chars) | string per row |
+| labels_tags | [] | [] | 0 rows in `clean.off_product_tag` | string per row |
+| allergens_tags | [] | [] | 0 rows in `clean.off_product_tag` | string per row |
+| additives_tags | [] | [] | 0 rows in `clean.off_product_tag` | string per row |
+| ingredients_analysis_tags | ["en:palm-oil-free", "en:vegan", "en:vegetarian"] | ["en:palm-oil-free", "en:vegan", "en:vegetarian"] | 3 rows in `clean.off_product_tag`: en:palm-oil-free, en:vegan, en:vegetarian | string per row |
+| nutriments.energy-kcal_100g → energy_kcal_100g | 55.3 | 55.3 | 55.3 | double |
+| nutriments.fat_100g → fat_100g | 0 | 0 | 0.0 | double |
+| nutriments.saturated-fat_100g → saturated_fat_100g | 0 | 0 | 0.0 | double |
+| nutriments.carbohydrates_100g → carbohydrates_100g | 11.8 | 11.8 | 11.8 | double |
+| nutriments.sugars_100g → sugars_100g | 0 | 0 | 0.0 | double |
+| nutriments.fiber_100g → fiber_100g | 1.65 | 1.65 | 1.65 | double |
+| nutriments.proteins_100g → proteins_100g | 3.29 | 3.29 | 3.29 | double |
+| nutriments.salt_100g → salt_100g | 0.121 | 0.121 | 0.121 | double |
+| nutriments.sodium_100g → sodium_100g | 0.0482 | 0.0482 | 0.0482 | double |
+| nutriments (other keys) | 56 more keys | 56 more keys | *(not kept)* |  |
+| created_t → created_at | 1627595303 | 1627595303 | 2021-07-29 21:48:23 | timestamp |
+| last_modified_t → last_modified_at | 1684694250 | 1684694250 | 2023-05-21 18:37:30 | timestamp |
+| → is_dup_gtin | — | — | `false` | boolean |
+
+The other two, key fields only (OFF's `unknown` Nutri-Score becomes NULL):
+
+| `code` | → `gtin14` | `product_name` | `brands` | `nova_group` source → clean | `nutriscore_grade` source → clean |
+|---|---|---|---|---|---|
+| 0813098020016 | 00813098020016 | KALE | Baker Farms | `NULL` → `NULL` | unknown → `NULL` |
+| 0011110181701 | 00011110181701 | Kale bag | Kroger, The Kroger Co. | `NULL` → `NULL` | unknown → `NULL` |
+
+Curated: `curated.recall_product`, three rows (`in_fdc` false, so the FDC columns are NULL).
+Not in `category_recall_rate`, whose products are FDC products, and not an allergen recall:
+
+| Column | `00011110181701` | `00038259114827` | `00813098020016` | Type | Comes from |
+|---|---|---|---|---|---|
+| gtin14 | 00011110181701 | 00038259114827 | 00813098020016 | string | `clean.fda_recall_upc.gtin14`: the join key |
+| recall_number | F-0009-2022 | F-0009-2022 | F-0009-2022 | string | `clean.fda_recall` |
+| event_id | 88689 | 88689 | 88689 | int | `clean.fda_recall` |
+| classification | Class I | Class I | Class I | string | `clean.fda_recall` |
+| status | Completed | Completed | Completed | string | `clean.fda_recall` |
+| recall_initiation_date | 2021-09-15 | 2021-09-15 | 2021-09-15 | date | `clean.fda_recall` |
+| recall_year | 2021 | 2021 | 2021 | int | year of `recall_initiation_date` |
+| recalling_firm | Terry and Joe Baker Farms, Llc dba Baker Farms | Terry and Joe Baker Farms, Llc dba Baker Farms | Terry and Joe Baker Farms, Llc dba Baker Farms | string | `clean.fda_recall` |
+| product_description | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellen… (354 chars) | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellen… (354 chars) | KALE NET WT 16 OZ (1 LB) 454g Sold under the following brand names: Baker Farms 3667 Ellen… (354 chars) | string | `clean.fda_recall` |
+| reason_for_recall | The firm was notified by one of their customers that during a random testing by ODA the pr… (137 chars) | The firm was notified by one of their customers that during a random testing by ODA the pr… (137 chars) | The firm was notified by one of their customers that during a random testing by ODA the pr… (137 chars) | string | `clean.fda_recall` |
+| reason_category | listeria | listeria | listeria | string | keyword match on `reason_for_recall` |
+| valid_check_digit | `true` | `true` | `true` | boolean | `clean.fda_recall_upc` |
+| fdc_id | `NULL` | `NULL` | `NULL` | int | `clean.fdc_product` (current record for the GTIN) |
+| fdc_description | `NULL` | `NULL` | `NULL` | string | `clean.fdc_product.description` |
+| brand_owner | `NULL` | `NULL` | `NULL` | string | `clean.fdc_product` |
+| branded_food_category | `NULL` | `NULL` | `NULL` | string | `clean.fdc_product` |
+| fdc_ingredients | `NULL` | `NULL` | `NULL` | string | `clean.fdc_product.ingredients` |
+| off_product_name | Kale bag | Kale | KALE | string | `clean.off_product.product_name` |
+| off_brands | Kroger, The Kroger Co. | Southeastern Grocers | Baker Farms | string | `clean.off_product.brands` |
+| nova_group | `NULL` | 1 | `NULL` | int | `clean.off_product` |
+| nutriscore_grade | `NULL` | a | `NULL` | string | `clean.off_product` |
+| in_off | `true` | `true` | `true` | boolean | an OFF product matched |
+| in_fdc | `false` | `false` | `false` | boolean | an FDC product matched |
+
+**Runs on `docker compose up`.** Tested 2026-12-10 from a cold start
+(`docker compose down -v`, which also deletes the S3 lake and the MongoDB volume, then
+`docker compose up -d --build`). Everything ran with no manual step and all checks passed,
+in about 13.5 minutes:
+
+| Stage | Container | Time |
+|---|---|---|
+| Step 2: create RDS instance, load Postgres + MongoDB | `ingest` | 4.4 min |
+| Step 3: extract to `raw/` | `ingest` | 4.8 min |
+| Step 4: clean | `spark-iceberg` | 3.0 min |
+| Step 5: curate | `spark-iceberg` | 0.6 min |
+| Step 6: validate | `spark-iceberg` | 0.5 min |
+
+Order is enforced by `depends_on`: `ingest` waits for `floci` and `mongo` to be healthy;
+`spark-iceberg` waits for `ingest` to exit successfully, then runs
+`jobs/run_pipeline.sh` (clean → curate → validate, stopping at the first failure).
+
+## Step 7: Athena (done)
+
+**Curated tables in the Glue Data Catalog.** Spark writes the curated tables through
+Glue's Iceberg REST endpoint, so they are registered the moment they are written:
+database `curated` (location `s3://food-lake/curated`) holds `recall_product`,
+`category_recall_rate` and `allergen_recall`, each a Glue `EXTERNAL_TABLE` with
+`table_type = ICEBERG`. Athena queries them directly; results go to
+`s3://food-lake/athena-results/`.
+
+**Saved queries, not views.** Floci's Athena accepts `CREATE VIEW` and reports success,
+but does not keep the view: the next query fails with "Table … does not exist". A view
+registered in Glue by hand (`TableType = VIRTUAL_VIEW`, as real Athena stores one) is
+not found either. Athena saved queries (named queries) work, so Step 7 uses four of
+them. `jobs/athena_queries.py` creates them (replacing earlier copies by name) and runs
+each one; it is the last step of `docker compose up`, because Floci keeps saved queries
+in memory. `notebooks/athena_results.ipynb` runs them again for the screenshots.
+
+| Saved query | Answers | Reads |
+|---|---|---|
+| `q1_recall_rate_by_nova` | Q1: recalled products per 1,000 by NOVA group, all recalls and Class I | `category_recall_rate` |
+| `q1_top_categories` | Q1: the 15 FDC categories (≥ 1,000 products) with the highest recall rate | `category_recall_rate` |
+| `q2_allergen_label_check` | Q2: recalls per undeclared allergen, and whether FDC ingredients / OFF tags list it | `allergen_recall` |
+| `q2_repeat_allergen_brand_owners` | Q2: FDC brand owners with more than one allergen recall | `allergen_recall` |
+
+**Results.**
+
+*Q1: recall rate by NOVA group (`q1_recall_rate_by_nova`).*
+
+| NOVA group | Products | Recalled | Class I recalled | Recalled per 1,000 | Class I per 1,000 |
+|---|---|---|---|---|---|
+| 1 (unprocessed) | 30,749 | 355 | 193 | 11.55 | 6.28 |
+| 2 (culinary ingredients) | 6,012 | 40 | 28 | 6.65 | 4.66 |
+| 3 (processed) | 58,232 | 419 | 182 | 7.20 | 3.13 |
+| 4 (ultra-processed) | 214,999 | 1,510 | 464 | 7.02 | 2.16 |
+| not in OFF / not graded | 133,262 | 630 | 267 | 4.73 | 2.00 |
+
+Recall risk is *not* concentrated in ultra-processed foods. Unprocessed products are
+recalled most often (11.6 per 1,000) and nearly three times as often for Class I
+(6.3 vs 2.2 per 1,000), because pathogen recalls (Listeria, Salmonella, E. coli) hit
+fresh produce.
+
+*Q1: highest-risk categories (`q1_top_categories`, top 5 of 15).*
+
+| FDC category | Products | Recalled | Class I | Per 1,000 |
+|---|---|---|---|---|
+| Pre-Packaged Fruit & Vegetables | 6,140 | 317 | 233 | 51.63 |
+| Deli Salads | 1,295 | 32 | 25 | 24.71 |
+| Frozen Fruit & Fruit Juice Concentrates | 2,190 | 50 | 35 | 22.83 |
+| Prepared Subs & Sandwiches | 1,073 | 24 | 20 | 22.37 |
+| Other Frozen Desserts | 1,893 | 40 | 15 | 21.13 |
+
+*Q2: undeclared allergens (`q2_allergen_label_check`).*
+
+| Allergen | Recalls | Products | FDC lists it | FDC misses it | OFF tags it | OFF misses it |
+|---|---|---|---|---|---|---|
+| milk | 258 | 288 | 40 | 145 | 47 | 239 |
+| tree nuts | 132 | 139 | 49 | 53 | 40 | 96 |
+| soy | 127 | 135 | 29 | 43 | 34 | 98 |
+| peanut | 113 | 131 | 10 | 93 | 8 | 129 |
+| wheat | 86 | 90 | 16 | 30 | 13 | 77 |
+| egg | 65 | 65 | 10 | 33 | 10 | 55 |
+| sesame | 20 | 20 | 1 | 6 | 1 | 19 |
+| fish | 16 | 16 | 3 | 6 | 0 | 15 |
+| shellfish | 6 | 7 | 1 | 2 | 1 | 6 |
+
+Milk is the most common undeclared allergen. For every allergen, the label data
+usually does not list it either: of the products FDC has ingredients for, it misses
+milk 145 times vs 40, and peanut 93 vs 10. So label data alone would rarely have
+flagged these products. Caveat: FDC and OFF hold the product's *current* label, which
+may differ from the label at recall time.
+
+*Q2: repeat offenders (`q2_repeat_allergen_brand_owners`, top 5 of 15).*
+
+| Brand owner (FDC) | Allergen recalls | Products | Allergens | Years |
+|---|---|---|---|---|
+| Meijer, Inc. | 19 | 17 | 6 | 2012–2025 |
+| Wegmans Food Markets, Inc. | 9 | 8 | 3 | 2017–2025 |
+| The J.M. Smucker Company | 8 | 15 | 1 | 2016 |
+| Arctic Zero | 7 | 7 | 1 | 2012 |
+| Hostess Brands, LLC | 7 | 9 | 1 | 2016 |
+
+Two patterns: retailers' store brands (Meijer, Wegmans) recall repeatedly across many
+allergens and years, while manufacturers (Smucker, Hostess, Arctic Zero) show one-off
+bursts: several recalls for a single allergen, all in one year.

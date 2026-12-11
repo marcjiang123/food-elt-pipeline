@@ -37,9 +37,7 @@ folder; details pending).
 
 Copied (no history) from the course repo `intro-DE-floci` (OneShop lakehouse).
 Kept as-is and working: `docker-compose.yaml`, `spark/`, `init/01-bootstrap-lake.sh`.
-**Templates still to replace**: `jobs/*.py` (OneShop bronze/silver jobs),
-`init/01-bootstrap-lake.sh` (still creates the OneShop Glue db `accounts`), and
-`README.md` (still the course README). Done: `loadgen/` → `ingest/`
+**Templates still to replace**: `README.md` (still the course README). Done: `loadgen/` → `ingest/`
 (Step 2), `compose-spark-intro.yaml` merged into `docker-compose.yaml`.
 
 Key differences from the course repo's pattern:
@@ -114,11 +112,10 @@ All data lives under `data/` (gitignored). Never commit it.
   (values as published; Step 4 types them). Read-only `etluser`/`etlpassword`.
 - MongoDB 7 container `mongo` (volume `mongo_data`): `off.products`.
 - Baseline counts → `s3://food-lake/baseline/source_counts.json`; Step 3's
-  extract must match it. Reruns skip objects whose audit record
-  (`public.load_audit`, `off._load_audit`: file bytes + row count) matches.
-- Tested 2026-12-09: first load ~4.5 min, rerun skips all (4 s). Floci deletes
-  the RDS container on `down`, so a cold `up` reloads Postgres (~2.5 min); Mongo
-  persists via volume. Container names are prefixed `food-` (the course repo's
+  extract must match it. Every run TRUNCATEs + COPYs the Postgres tables and
+  drops + refills the Mongo collection (no skip logic; simplified 2026-12-10).
+- Tested 2026-12-10: full load ~2 min (Postgres 71 s, Mongo 53 s). Floci deletes
+  the RDS container on `down`. Container names are prefixed `food-` (the course repo's
   stopped `floci`/`spark-iceberg` containers hold the unprefixed names). RDS
   shell: `docker exec <floci-aws-rds-db-...> psql -U etluser -d sources`.
 - System Python has no pip/venv; test Python against stubs or inside Docker.
@@ -132,6 +129,36 @@ All data lives under `data/` (gitignored). Never commit it.
   that distinction). OFF JSONL drops Mongo `_id`.
 - Verified 2026-12-10: values identical to the source files; rerun leaves 7 files.
 
+## Step 4 clean (`jobs/clean.py`, run by `jobs/run_pipeline.sh` in `spark-iceberg`)
+- Reads newest `raw/<dataset>/<date>/` with a manifest; checks row counts; writes
+  `clean.fdc_product`, `clean.fda_recall`, `clean.fda_recall_upc` (child),
+  `clean.off_product`, `clean.off_product_tag` (child) with `createOrReplace()`.
+  Glue db created in the job (`CREATE DATABASE IF NOT EXISTS clean LOCATION
+  's3://food-lake/clean'`).
+- One bucket `food-lake` for everything (decided 2026-12-10): `baseline/`,
+  `raw/`, `clean/`, `curated/`, `athena-results/` (Athena OutputLocation).
+  The old template buckets `warehouse` / `athena-results` are gone. (The
+  `warehouse` = 000000000000 Spark/PyIceberg setting is the account id, unrelated.)
+- Keys: `gtin14` (digits, lpad 14, NULL unless 8-14 digits); `*_norm` company
+  names. Duplicates flagged (`is_dup_gtin` keeps newest), never removed.
+- `fda_recall_upc` drops GS1 restricted-circulation codes (gtin14 prefixes
+  `02`, `002`, `0000002`): store-internal, reused across retailers (user decision
+  2026-12-10, "for now"). Loses 6 of 3,938 matched recalls. `04…` codes were
+  spot-checked in Step 5: real Aldi/German barcodes, kept.
+- Spark CSV: `escape='"'` needed (Postgres doubles quotes); Spark reads both
+  NULL and `""` as null. Run with `--driver-memory 4g`. ~3 min.
+- Template OneShop jobs deleted. spark-iceberg command:
+  bootstrap && run_pipeline.sh; exec notebook (Jupyter starts even on failure).
+
+## Step 5 curate (`jobs/curate.py`, after clean.py in run_pipeline.sh, ~30 s)
+- `curated.recall_product` (5,103), `curated.category_recall_rate` (933),
+  `curated.allergen_recall` (921) in `s3://food-lake/curated`. Join on gtin14:
+  fda_recall_upc → fdc_product (NOT is_dup_gtin) and off_product (NOT is_dup_gtin);
+  recall join NULL-safe on recall_number + event_id.
+- Coverage: 29,673 recalls = 16,498 no barcode + 9,243 unmatched + 3,932 matched.
+- `04…` gtin14 = EAN-13 starting 4 (Germany/Aldi), real barcodes, kept. The
+  restricted range is `004…`, not `04…`. No firm-name fallback join (skipped).
+
 ## Open questions for the instructor
 - Shared data folder: location, size limit, layout; do graders place files in
   `data/` by hand or should the pipeline download from a link?
@@ -143,8 +170,22 @@ Pipeline reads from `data/` (mounted). A fetch/check step at the start of
 direct URL is set in `.env`, otherwise fails with a clear message saying which
 files to get and where.
 
+## Step 6 validate (`jobs/validate.py`, last step of run_pipeline.sh)
+- Row counts source (baseline) = raw (manifest) = clean; curated consistency
+  (Q1 sums, no orphan rows); join key not-null / unique checks. Exits 1 on any
+  failure. Hand traces in `report.md`: F-1519-2016 (FDC+OFF, allergen),
+  F-0014-2024 (FDC only, dup tie-break), F-0009-2022 (OFF only, 3 barcodes).
+
+## Step 7 Athena (`jobs/athena_queries.py`, last step of run_pipeline.sh)
+- Floci Athena: `CREATE VIEW` "succeeds" but isn't kept; Glue VIRTUAL_VIEW tables
+  aren't read either. So 4 **saved (named) queries** (q1_recall_rate_by_nova,
+  q1_top_categories, q2_allergen_label_check, q2_repeat_allergen_brand_owners),
+  recreated each run (Floci keeps them in memory). Plain SELECTs on the curated
+  Iceberg tables work.
+- `notebooks/athena_results.ipynb` runs them for screenshots (executed with
+  `jupyter nbconvert --execute --inplace` inside spark-iceberg).
+
 ## Next steps
-1. Step 1 done (see `report.md`).
-2. Step 2 done and tested.
-3. Step 3 done. Next: Step 4 Spark cleaning jobs reading `raw/` (keep Jupyter in
-   `spark-iceberg`: user wants it for Step 7 query screenshots).
+1. Steps 1-7 done (see `report.md`).
+2. Remaining: README rewrite (grader instructions, data access), repo cleanup
+   decisions, slide deck.
